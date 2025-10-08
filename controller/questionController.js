@@ -5,11 +5,23 @@ import mongoose from "mongoose";
 // ==================== GET FIRST QUESTION ====================
 export const getFirstQuestion = async (req, res) => {
   try {
-    const firstQuestion = await Question.findOne({ isFirst: true });
+    const { uniquePartnerId } = req.query;
+
+    // ✅ NEW: Require uniquePartnerId for multi-tenant support
+    if (!uniquePartnerId) {
+      return res.status(400).json({
+        error: "uniquePartnerId is required",
+      });
+    }
+
+    const firstQuestion = await Question.findOne({
+      isFirst: true,
+      uniquePartnerId, // ✅ NEW: Filter by partner
+    });
 
     if (!firstQuestion) {
       return res.status(404).json({
-        error: "No starting question found",
+        error: "No starting question found for this partner",
         suggestion: "Create a starting question in the admin panel",
       });
     }
@@ -28,6 +40,7 @@ export const getFirstQuestion = async (req, res) => {
       nodeType: firstQuestion.nodeType,
       position: firstQuestion.position,
       flowId: firstQuestion.flowId,
+      uniquePartnerId: firstQuestion.uniquePartnerId, // ✅ NEW: Include in response
     };
 
     console.log("Sending first question:", transformedQuestion);
@@ -42,6 +55,7 @@ export const getFirstQuestion = async (req, res) => {
 export const getQuestionById = async (req, res) => {
   try {
     const { id } = req.params;
+    const { uniquePartnerId } = req.query; // ✅ NEW: Get partner ID
 
     console.log("Looking for question with ID:", id, "Type:", typeof id);
 
@@ -49,7 +63,13 @@ export const getQuestionById = async (req, res) => {
       return res.status(400).json({ error: "Invalid question ID format" });
     }
 
-    const question = await Question.findById(id);
+    // ✅ NEW: Build query with optional partner filtering
+    const query = { _id: id };
+    if (uniquePartnerId) {
+      query.uniquePartnerId = uniquePartnerId;
+    }
+
+    const question = await Question.findOne(query);
 
     if (!question) {
       return res.status(404).json({ error: "Question not found" });
@@ -69,6 +89,7 @@ export const getQuestionById = async (req, res) => {
       nodeType: question.nodeType,
       position: question.position,
       flowId: question.flowId,
+      uniquePartnerId: question.uniquePartnerId, // ✅ NEW: Include in response
     };
 
     console.log("Sending question:", transformedQuestion);
@@ -89,6 +110,7 @@ export const processAnswer = async (req, res) => {
       actionType = "next_question",
       actionValue,
       buttonLabel,
+      uniquePartnerId, // ✅ Include partner context
     } = req.body;
 
     console.log("Processing answer:", {
@@ -96,6 +118,7 @@ export const processAnswer = async (req, res) => {
       questionId,
       answer,
       actionType,
+      uniquePartnerId,
     });
 
     // Validate required fields
@@ -109,32 +132,49 @@ export const processAnswer = async (req, res) => {
       return res.status(400).json({ error: "Invalid question ID format" });
     }
 
-    // Get the question
-    const question = await Question.findById(questionId);
+    // ✅ Get the question with partner validation
+    const query = { _id: questionId };
+    if (uniquePartnerId) {
+      query.uniquePartnerId = uniquePartnerId;
+    }
+
+    const question = await Question.findOne(query);
     if (!question) {
-      return res.status(404).json({ error: "Question not found" });
+      return res.status(404).json({
+        error: uniquePartnerId
+          ? "Question not found for this partner"
+          : "Question not found",
+      });
     }
 
     console.log("Found question:", question.text, "Type:", question.type);
 
-    // Find or create conversation
+    // Find or create conversation with partner context
+
     let conversation = await Conversation.findOne({
       userId,
+      uniquePartnerId, // ✅ Add partner filter to lookup
       status: "active",
     });
 
     if (!conversation) {
+      console.log("Creating new conversation for partner:", uniquePartnerId);
       conversation = new Conversation({
         userId,
+        uniquePartnerId, // ✅ REQUIRED FIELD: Include partner ID
         answers: [],
         status: "active",
         metadata: {
           flowId: question.flowId || "default-flow",
+          uniquePartnerId: question.uniquePartnerId, // ✅ Also in metadata
+          startedAt: new Date(), // ✅ Add start time
           userAgent: req.headers["user-agent"],
           ipAddress: req.ip,
           referrer: req.headers.referer,
         },
       });
+    } else {
+      console.log("Found existing conversation for partner:", uniquePartnerId);
     }
 
     // Validate user input if required
@@ -196,18 +236,44 @@ export const processAnswer = async (req, res) => {
       console.log("Conversation saved with answer:", answer);
     }
 
-    // ✅ SMART HYBRID ROUTING LOGIC
+    // ✅ ENHANCED HYBRID ROUTING LOGIC WITH BETTER DEBUGGING
     let nextQuestion = null;
     let selectedOption = null;
+
+    console.log("🔄 Processing question type:", question.type);
+    console.log("🔄 Question options:", question.options);
 
     // PRIORITY 1: Check if question has options (modern routing)
     if (question.options && question.options.length > 0) {
       console.log("🔄 Using options-based routing");
 
       if (question.type === "choice") {
-        // Find selected option for choice questions
-        selectedOption = question.options.find((opt) => opt.label === answer);
+        // ✅ FIXED: Better option matching logic
+        console.log("🔍 Looking for option with label:", answer);
+        console.log(
+          "🔍 Available options:",
+          question.options.map((opt) => ({
+            label: opt.label,
+            actionType: opt.actionType,
+            nextQuestionId: opt.nextQuestionId,
+          }))
+        );
+
+        selectedOption = question.options.find((opt) => {
+          const match = opt.label === answer;
+          console.log(`🔍 Comparing "${opt.label}" === "${answer}": ${match}`);
+          return match;
+        });
+
         console.log("🔗 Selected choice option:", selectedOption);
+
+        if (!selectedOption) {
+          console.error("❌ No matching option found for answer:", answer);
+          return res.status(400).json({
+            error: "Invalid option selected",
+            availableOptions: question.options.map((opt) => opt.label),
+          });
+        }
       } else {
         // Use first option for non-choice questions with options
         selectedOption = question.options[0];
@@ -228,12 +294,23 @@ export const processAnswer = async (req, res) => {
           if (
             selectedOption.nextQuestionId &&
             selectedOption.nextQuestionId !== "END_CONVERSATION" &&
-            selectedOption.nextQuestionId.trim() !== ""
+            selectedOption.nextQuestionId.toString().trim() !== ""
           ) {
-            const followUpQuestion = await Question.findById(
+            console.log(
+              "🔄 External link has follow-up question:",
               selectedOption.nextQuestionId
             );
+
+            const followUpQuestion = await Question.findOne({
+              _id: selectedOption.nextQuestionId,
+              uniquePartnerId: question.uniquePartnerId, // ✅ Partner-specific lookup
+            });
+
             if (followUpQuestion) {
+              console.log(
+                "✅ Found follow-up question:",
+                followUpQuestion.text
+              );
               return res.json({
                 action: "external_link_with_followup",
                 url: selectedOption.actionValue,
@@ -241,6 +318,11 @@ export const processAnswer = async (req, res) => {
                 message: "Opening external link and continuing...",
                 nextQuestion: transformQuestion(followUpQuestion),
               });
+            } else {
+              console.log(
+                "⚠️ Follow-up question not found:",
+                selectedOption.nextQuestionId
+              );
             }
           }
 
@@ -269,13 +351,24 @@ export const processAnswer = async (req, res) => {
         else if (
           selectedOption.nextQuestionId &&
           selectedOption.nextQuestionId !== "END_CONVERSATION" &&
-          selectedOption.nextQuestionId.trim() !== ""
+          selectedOption.nextQuestionId.toString().trim() !== ""
         ) {
-          nextQuestion = await Question.findById(selectedOption.nextQuestionId);
+          console.log(
+            "🔄 Looking for next question:",
+            selectedOption.nextQuestionId
+          );
+
+          nextQuestion = await Question.findOne({
+            _id: selectedOption.nextQuestionId,
+            uniquePartnerId: question.uniquePartnerId, // ✅ Partner-specific lookup
+          });
+
           console.log(
             "✅ Found next question via options:",
             nextQuestion?.text
           );
+        } else {
+          console.log("⚠️ Option has no valid nextQuestionId:", selectedOption);
         }
       }
     }
@@ -297,7 +390,10 @@ export const processAnswer = async (req, res) => {
           message: "Thank you for your time! We'll get back to you soon.",
         });
       } else {
-        nextQuestion = await Question.findById(question.nextQuestionId);
+        nextQuestion = await Question.findOne({
+          _id: question.nextQuestionId,
+          uniquePartnerId: question.uniquePartnerId, // ✅ Partner-specific lookup
+        });
         console.log(
           "✅ Found next question via legacy field:",
           nextQuestion?.text
@@ -333,7 +429,7 @@ export const processAnswer = async (req, res) => {
       });
     }
   } catch (error) {
-    console.error("Error processing answer:", error);
+    console.error("❌ Error processing answer:", error);
     res.status(500).json({
       error: "Failed to process answer",
       details: error.message,
@@ -359,9 +455,19 @@ function transformQuestion(question) {
 // ==================== GET ALL QUESTIONS (ADMIN) ====================
 export const getAllQuestions = async (req, res) => {
   try {
-    const { flowId = "default-flow" } = req.query;
+    const { flowId = "default-flow", uniquePartnerId } = req.query;
 
-    const questions = await Question.find({ flowId })
+    // ✅ NEW: Require uniquePartnerId for multi-tenant support
+    if (!uniquePartnerId) {
+      return res.status(400).json({
+        error: "uniquePartnerId is required",
+      });
+    }
+
+    const questions = await Question.find({
+      flowId,
+      uniquePartnerId, // ✅ NEW: Filter by partner
+    })
       .populate("nextQuestionId", "text type")
       .populate("options.nextQuestionId", "text type")
       .sort({ createdAt: -1 });
@@ -378,15 +484,25 @@ export const createQuestion = async (req, res) => {
   try {
     const questionData = req.body;
 
+    // ✅ NEW: Require uniquePartnerId
+    if (!questionData.uniquePartnerId) {
+      return res.status(400).json({
+        error: "uniquePartnerId is required",
+      });
+    }
+
     // Validation
     if (!questionData.text || !questionData.type) {
       return res.status(400).json({ error: "Text and type are required" });
     }
 
-    // If this is set as first question, unset others
+    // ✅ UPDATED: If this is set as first question, unset others FOR THIS PARTNER ONLY
     if (questionData.isFirst) {
       await Question.updateMany(
-        { flowId: questionData.flowId || "default-flow" },
+        {
+          flowId: questionData.flowId || "default-flow",
+          uniquePartnerId: questionData.uniquePartnerId, // ✅ NEW: Partner-specific
+        },
         { isFirst: false }
       );
     }
@@ -414,11 +530,12 @@ export const updateQuestion = async (req, res) => {
       return res.status(400).json({ error: "Invalid question ID format" });
     }
 
-    // If setting as first question, unset others
-    if (updates.isFirst) {
+    // ✅ UPDATED: If setting as first question, unset others FOR THIS PARTNER ONLY
+    if (updates.isFirst && updates.uniquePartnerId) {
       await Question.updateMany(
         {
           flowId: updates.flowId || "default-flow",
+          uniquePartnerId: updates.uniquePartnerId, // ✅ NEW: Partner-specific
           _id: { $ne: id },
         },
         { isFirst: false }
@@ -448,18 +565,39 @@ export const updateQuestion = async (req, res) => {
 export const deleteQuestion = async (req, res) => {
   try {
     const { id } = req.params;
+    const { uniquePartnerId } = req.query; // ✅ NEW: Get from query params
 
-    // ✅ FIXED: Added validation
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: "Invalid question ID format" });
     }
 
-    // Remove references to this question
-    await Question.updateMany({ nextQuestionId: id }, { nextQuestionId: null });
+    // ✅ NEW: Optional - Add partner validation for extra security
+    if (uniquePartnerId) {
+      const questionToDelete = await Question.findOne({
+        _id: id,
+        uniquePartnerId,
+      });
+      if (!questionToDelete) {
+        return res.status(404).json({
+          error: "Question not found for this partner",
+        });
+      }
+    }
 
-    // ✅ FIXED: Properly remove option references
+    // ✅ UPDATED: Remove references to this question (partner-specific if provided)
+    const updateFilter = uniquePartnerId
+      ? { nextQuestionId: id, uniquePartnerId }
+      : { nextQuestionId: id };
+
+    await Question.updateMany(updateFilter, { nextQuestionId: null });
+
+    // ✅ UPDATED: Properly remove option references (partner-specific if provided)
+    const optionFilter = uniquePartnerId
+      ? { "options.nextQuestionId": id, uniquePartnerId }
+      : { "options.nextQuestionId": id };
+
     await Question.updateMany(
-      { "options.nextQuestionId": id },
+      optionFilter,
       { $set: { "options.$[elem].nextQuestionId": null } },
       { arrayFilters: [{ "elem.nextQuestionId": id }] }
     );

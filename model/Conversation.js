@@ -7,6 +7,11 @@ const conversationSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    uniquePartnerId: {
+      type: String,
+      required: true,
+      index: true,
+    },
 
     // ==================== ENHANCED ANSWERS WITH DATA COLLECTION ====================
     answers: [
@@ -118,6 +123,8 @@ const conversationSchema = new mongoose.Schema(
 conversationSchema.index({ userId: 1, status: 1 });
 conversationSchema.index({ "metadata.startedAt": -1 });
 conversationSchema.index({ "collectedData.email.value": 1 });
+conversationSchema.index({ uniquePartnerId: 1, status: 1 });
+conversationSchema.index({ uniquePartnerId: 1, userId: 1, status: 1 });
 
 // ==================== METHODS ====================
 conversationSchema.methods.updateCollectedData = function (dataType, value) {

@@ -2,13 +2,18 @@ import mongoose from "mongoose";
 
 const questionSchema = new mongoose.Schema(
   {
+    uniquePartnerId: {
+      type: String,
+      required: true,
+      index: true, // For faster queries
+    },
     text: {
       type: String,
       required: true,
     },
     type: {
       type: String,
-      enum: ["text", "choice", "data_collection", "message", "end"],
+      enum: ["choice", "data_collection", "message", "end"],
       required: true,
     },
 
@@ -21,7 +26,7 @@ const questionSchema = new mongoose.Schema(
         },
         actionType: {
           type: String,
-          enum: ["next_question", "external_link", "end_conversation"],
+          enum: ["next_question", "external_link"],
           default: "next_question",
         },
         actionValue: {
@@ -103,6 +108,9 @@ questionSchema.index({ isFirst: 1 });
 questionSchema.index({ flowId: 1 });
 questionSchema.index({ nodeType: 1 });
 questionSchema.index({ "dataCollection.dataType": 1 });
+
+questionSchema.index({ uniquePartnerId: 1, flowId: 1 });
+questionSchema.index({ uniquePartnerId: 1, isFirst: 1 });
 
 // ==================== VALIDATION METHODS ====================
 questionSchema.methods.validateUserInput = function (input) {
