@@ -3,9 +3,19 @@ import mongoose from "mongoose";
 
 export const getFlowData = async (req, res) => {
   try {
-    const { flowId = "default-flow" } = req.params;
+    const { flowId = "default-flow", uniquePartnerId } = req.params;
 
-    const questions = await Question.find({ flowId })
+    // ✅ NEW: Require uniquePartnerId for multi-tenant support
+    if (!uniquePartnerId) {
+      return res.status(400).json({
+        error: "uniquePartnerId is required",
+      });
+    }
+
+    const questions = await Question.find({
+      flowId,
+      uniquePartnerId, // ✅ NEW: Filter by partner
+    })
       .populate("nextQuestionId", "text nodeType type")
       .populate("options.nextQuestionId", "text nodeType type")
       .sort({ createdAt: 1 });
@@ -25,6 +35,7 @@ export const getFlowData = async (req, res) => {
         isFirst: q.isFirst,
         parentQuestionId: q.parentQuestionId?.toString() || null,
         metadata: q.metadata,
+        uniquePartnerId: q.uniquePartnerId, // ✅ NEW: Include partner ID
       },
     }));
 
@@ -70,7 +81,14 @@ export const getFlowData = async (req, res) => {
 
 export const addNode = async (req, res) => {
   try {
-    const { parentId, nodeType, position } = req.body;
+    const { parentId, nodeType, position, uniquePartnerId } = req.body;
+
+    // ✅ NEW: Require uniquePartnerId
+    if (!uniquePartnerId) {
+      return res.status(400).json({
+        error: "uniquePartnerId is required",
+      });
+    }
 
     // Create new question node with enhanced defaults
     const defaultData = getDefaultNodeData(nodeType);
@@ -79,6 +97,7 @@ export const addNode = async (req, res) => {
       ...defaultData,
       nodeType,
       position,
+      uniquePartnerId, // ✅ NEW: Include partner ID
       parentQuestionId: mongoose.Types.ObjectId.isValid(parentId)
         ? parentId
         : null,
@@ -87,9 +106,12 @@ export const addNode = async (req, res) => {
 
     const savedQuestion = await newQuestion.save();
 
-    // Update parent to connect to new node
+    // ✅ UPDATED: Update parent to connect to new node (with partner validation)
     if (parentId && mongoose.Types.ObjectId.isValid(parentId)) {
-      const parent = await Question.findById(parentId);
+      const parent = await Question.findOne({
+        _id: parentId,
+        uniquePartnerId, // ✅ NEW: Ensure parent belongs to same partner
+      });
       if (parent && parent.type === "text") {
         parent.nextQuestionId = savedQuestion._id;
         await parent.save();
@@ -109,6 +131,7 @@ export const addNode = async (req, res) => {
         nextQuestionId: savedQuestion.nextQuestionId?.toString() || null,
         isFirst: savedQuestion.isFirst,
         parentQuestionId: savedQuestion.parentQuestionId?.toString() || null,
+        uniquePartnerId: savedQuestion.uniquePartnerId, // ✅ NEW: Include in response
       },
     });
   } catch (error) {
@@ -165,7 +188,14 @@ function getDefaultNodeData(nodeType) {
 export const saveFlowData = async (req, res) => {
   try {
     const { nodes, edges } = req.body;
-    const { flowId = "default-flow" } = req.params;
+    const { flowId = "default-flow", uniquePartnerId } = req.params;
+
+    // ✅ NEW: Require uniquePartnerId
+    if (!uniquePartnerId) {
+      return res.status(400).json({
+        error: "uniquePartnerId is required",
+      });
+    }
 
     for (const node of nodes) {
       if (!mongoose.Types.ObjectId.isValid(node.id)) {
@@ -173,22 +203,29 @@ export const saveFlowData = async (req, res) => {
       }
 
       try {
-        await Question.findByIdAndUpdate(node.id, {
-          position: node.position,
-          text: node.data.text,
-          type: node.data.questionType,
-          options: node.data.options || [],
-          dataCollection: node.data.dataCollection,
-          messageSettings: node.data.messageSettings,
-          nextQuestionId:
-            node.data.nextQuestionId &&
-            mongoose.Types.ObjectId.isValid(node.data.nextQuestionId)
-              ? node.data.nextQuestionId
-              : null,
-          isFirst: node.data.isFirst || false,
-          nodeType: node.type,
-          updatedAt: new Date(),
-        });
+        // ✅ UPDATED: Only update nodes that belong to this partner
+        await Question.findOneAndUpdate(
+          {
+            _id: node.id,
+            uniquePartnerId, // ✅ NEW: Ensure node belongs to partner
+          },
+          {
+            position: node.position,
+            text: node.data.text,
+            type: node.data.questionType,
+            options: node.data.options || [],
+            dataCollection: node.data.dataCollection,
+            messageSettings: node.data.messageSettings,
+            nextQuestionId:
+              node.data.nextQuestionId &&
+              mongoose.Types.ObjectId.isValid(node.data.nextQuestionId)
+                ? node.data.nextQuestionId
+                : null,
+            isFirst: node.data.isFirst || false,
+            nodeType: node.type,
+            updatedAt: new Date(),
+          }
+        );
       } catch (updateError) {
         console.error(`Error updating node ${node.id}:`, updateError.message);
       }
@@ -204,21 +241,40 @@ export const saveFlowData = async (req, res) => {
 export const deleteNode = async (req, res) => {
   try {
     const { nodeId } = req.params;
+    const { uniquePartnerId } = req.query; // ✅ NEW: Get from query params
 
     if (!mongoose.Types.ObjectId.isValid(nodeId)) {
       return res.status(400).json({ error: "Invalid node ID format" });
     }
 
-    // Remove references to this node
-    await Question.updateMany(
-      { nextQuestionId: nodeId },
-      { nextQuestionId: null }
-    );
+    // ✅ NEW: Optional partner validation for extra security
+    if (uniquePartnerId) {
+      const nodeToDelete = await Question.findOne({
+        _id: nodeId,
+        uniquePartnerId,
+      });
+      if (!nodeToDelete) {
+        return res.status(404).json({
+          error: "Node not found for this partner",
+        });
+      }
+    }
 
-    await Question.updateMany(
-      { "options.nextQuestionId": nodeId },
-      { $pull: { options: { nextQuestionId: nodeId } } }
-    );
+    // ✅ UPDATED: Remove references to this node (partner-specific if provided)
+    const updateFilter = uniquePartnerId
+      ? { nextQuestionId: nodeId, uniquePartnerId }
+      : { nextQuestionId: nodeId };
+
+    await Question.updateMany(updateFilter, { nextQuestionId: null });
+
+    // ✅ UPDATED: Remove option references (partner-specific if provided)
+    const optionFilter = uniquePartnerId
+      ? { "options.nextQuestionId": nodeId, uniquePartnerId }
+      : { "options.nextQuestionId": nodeId };
+
+    await Question.updateMany(optionFilter, {
+      $pull: { options: { nextQuestionId: nodeId } },
+    });
 
     // Delete the node
     await Question.findByIdAndDelete(nodeId);
@@ -232,7 +288,21 @@ export const deleteNode = async (req, res) => {
 
 export const createStartNode = async (req, res) => {
   try {
-    const existingStart = await Question.findOne({ isFirst: true });
+    const { uniquePartnerId } = req.body;
+
+    // ✅ NEW: Require uniquePartnerId
+    if (!uniquePartnerId) {
+      return res.status(400).json({
+        error: "uniquePartnerId is required",
+      });
+    }
+
+    // ✅ UPDATED: Check for existing start node for THIS PARTNER
+    const existingStart = await Question.findOne({
+      isFirst: true,
+      uniquePartnerId,
+    });
+
     if (existingStart) {
       return res.json({
         id: existingStart._id.toString(),
@@ -247,6 +317,7 @@ export const createStartNode = async (req, res) => {
           nextQuestionId: existingStart.nextQuestionId?.toString() || null,
           isFirst: true,
           parentQuestionId: null,
+          uniquePartnerId: existingStart.uniquePartnerId, // ✅ NEW: Include in response
         },
       });
     }
@@ -258,6 +329,7 @@ export const createStartNode = async (req, res) => {
       position: { x: 400, y: 100 },
       isFirst: true,
       flowId: "default-flow",
+      uniquePartnerId, // ✅ NEW: Include partner ID
       options: [],
     });
 
@@ -276,6 +348,7 @@ export const createStartNode = async (req, res) => {
         nextQuestionId: null,
         isFirst: true,
         parentQuestionId: null,
+        uniquePartnerId: saved.uniquePartnerId, // ✅ NEW: Include in response
       },
     });
   } catch (error) {

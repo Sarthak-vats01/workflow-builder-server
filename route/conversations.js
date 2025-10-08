@@ -5,20 +5,27 @@ import Conversation from "../model/Conversation.js";
 // POST /api/conversations - Save conversation answer
 router.post("/", async (req, res) => {
   try {
-    const { userId, questionId, questionText, answer } = req.body;
+    const { userId, questionId, questionText, answer, uniquePartnerId } =
+      req.body;
 
-    if (!userId || !questionId || !answer) {
-      return res
-        .status(400)
-        .json({ error: "UserId, questionId, and answer are required" });
+    // ✅ UPDATED: Require uniquePartnerId
+    if (!userId || !questionId || !answer || !uniquePartnerId) {
+      return res.status(400).json({
+        error: "UserId, questionId, answer, and uniquePartnerId are required",
+      });
     }
 
-    // Find or create conversation for this user
-    let conversation = await Conversation.findOne({ userId, status: "active" });
+    // ✅ UPDATED: Find or create conversation for this user AND partner
+    let conversation = await Conversation.findOne({
+      userId,
+      uniquePartnerId, // ✅ NEW: Filter by partner
+      status: "active",
+    });
 
     if (!conversation) {
       conversation = new Conversation({
         userId,
+        uniquePartnerId, // ✅ NEW: Include partner ID
         answers: [],
         status: "active",
       });
@@ -45,14 +52,22 @@ router.post("/", async (req, res) => {
 // POST /api/conversations/complete - Mark conversation as complete
 router.post("/complete", async (req, res) => {
   try {
-    const { userId } = req.body;
+    const { userId, uniquePartnerId } = req.body;
 
-    if (!userId) {
-      return res.status(400).json({ error: "UserId is required" });
+    // ✅ UPDATED: Require both userId and uniquePartnerId
+    if (!userId || !uniquePartnerId) {
+      return res.status(400).json({
+        error: "UserId and uniquePartnerId are required",
+      });
     }
 
+    // ✅ UPDATED: Filter by both user and partner
     const conversation = await Conversation.findOneAndUpdate(
-      { userId, status: "active" },
+      {
+        userId,
+        uniquePartnerId, // ✅ NEW: Filter by partner
+        status: "active",
+      },
       { status: "completed", updatedAt: new Date() },
       { new: true }
     );
@@ -68,10 +83,20 @@ router.post("/complete", async (req, res) => {
   }
 });
 
-// GET /api/conversations - Get all conversations (for admin)
+// GET /api/conversations - Get all conversations for a partner (admin)
 router.get("/", async (req, res) => {
   try {
-    const conversations = await Conversation.find({})
+    const { uniquePartnerId } = req.query;
+
+    // ✅ NEW: Require uniquePartnerId for admin view
+    if (!uniquePartnerId) {
+      return res.status(400).json({
+        error: "uniquePartnerId is required",
+      });
+    }
+
+    // ✅ UPDATED: Filter conversations by partner
+    const conversations = await Conversation.find({ uniquePartnerId })
       .populate("answers.questionId", "text type")
       .sort({ updatedAt: -1 })
       .limit(100);
@@ -83,11 +108,22 @@ router.get("/", async (req, res) => {
   }
 });
 
-// GET /api/conversations/:userId - Get conversation by userId
+// GET /api/conversations/:userId - Get conversation by userId for a partner
 router.get("/:userId", async (req, res) => {
   try {
+    const { uniquePartnerId } = req.query;
+
+    // ✅ NEW: Require uniquePartnerId
+    if (!uniquePartnerId) {
+      return res.status(400).json({
+        error: "uniquePartnerId is required",
+      });
+    }
+
+    // ✅ UPDATED: Filter by both user and partner
     const conversation = await Conversation.findOne({
       userId: req.params.userId,
+      uniquePartnerId, // ✅ NEW: Filter by partner
       status: "active",
     }).populate("answers.questionId", "text type");
 
