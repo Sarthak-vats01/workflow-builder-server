@@ -117,54 +117,6 @@ export const processAnswer = async (req, res) => {
 
     console.log("Found question:", question.text, "Type:", question.type);
 
-    // For message type questions with auto-advance, handle specially
-    if (question.type === "message" && question.messageSettings?.autoAdvance) {
-      if (question.nextQuestionId) {
-        const nextQuestion = await Question.findById(question.nextQuestionId);
-        if (nextQuestion) {
-          const transformedNext = {
-            _id: nextQuestion._id.toString(),
-            text: nextQuestion.text,
-            type: nextQuestion.type,
-            options: nextQuestion.options || [],
-            dataCollection: nextQuestion.dataCollection,
-            messageSettings: nextQuestion.messageSettings,
-            nextQuestionId: nextQuestion.nextQuestionId
-              ? nextQuestion.nextQuestionId.toString()
-              : null,
-            isFirst: nextQuestion.isFirst,
-            nodeType: nextQuestion.nodeType,
-          };
-
-          return res.json({
-            action: "next_question",
-            nextQuestion: transformedNext,
-          });
-        }
-      }
-
-      return res.json({
-        action: "end_conversation",
-        message: "Thank you for your time!",
-      });
-    }
-
-    // Validate user input if required
-    if (
-      answer &&
-      (question.dataCollection?.isRequired ||
-        question.type === "data_collection")
-    ) {
-      const validationResult = question.validateUserInput(answer);
-      if (!validationResult.isValid) {
-        return res.status(400).json({
-          error: "Validation failed",
-          validationError: validationResult.error,
-          field: question.dataCollection?.dataType,
-        });
-      }
-    }
-
     // Find or create conversation
     let conversation = await Conversation.findOne({
       userId,
@@ -183,6 +135,22 @@ export const processAnswer = async (req, res) => {
           referrer: req.headers.referer,
         },
       });
+    }
+
+    // Validate user input if required
+    if (
+      answer &&
+      (question.dataCollection?.isRequired ||
+        question.type === "data_collection")
+    ) {
+      const validationResult = question.validateUserInput(answer);
+      if (!validationResult.isValid) {
+        return res.status(400).json({
+          error: "Validation failed",
+          validationError: validationResult.error,
+          field: question.dataCollection?.dataType,
+        });
+      }
     }
 
     // Process answer data (only if answer provided)
@@ -228,78 +196,67 @@ export const processAnswer = async (req, res) => {
       console.log("Conversation saved with answer:", answer);
     }
 
-    // Determine next question
+    // ✅ SMART HYBRID ROUTING LOGIC
     let nextQuestion = null;
+    let selectedOption = null;
 
-    if (question.type === "choice") {
-      // ✅ FIXED: For choice questions, find the selected option
-      const selectedOption = question.options.find(
-        (opt) => opt.label === answer
-      );
+    // PRIORITY 1: Check if question has options (modern routing)
+    if (question.options && question.options.length > 0) {
+      console.log("🔄 Using options-based routing");
+
+      if (question.type === "choice") {
+        // Find selected option for choice questions
+        selectedOption = question.options.find((opt) => opt.label === answer);
+        console.log("🔗 Selected choice option:", selectedOption);
+      } else {
+        // Use first option for non-choice questions with options
+        selectedOption = question.options[0];
+        console.log("🔗 Using first option for routing:", selectedOption);
+      }
 
       if (selectedOption) {
-        console.log("🔗 Selected option:", selectedOption);
+        console.log("🔄 Processing selected option:", selectedOption);
 
-        // ✅ FIXED: Handle option-specific action types properly
+        // Handle external link actions
         if (selectedOption.actionType === "external_link") {
           console.log(
             "🔗 Processing external link:",
             selectedOption.actionValue
           );
-          console.log("🔗 Next question ID:", selectedOption.nextQuestionId);
 
-          // ✅ FIXED: Check for follow-up question FIRST
+          // Check for follow-up question after external link
           if (
             selectedOption.nextQuestionId &&
             selectedOption.nextQuestionId !== "END_CONVERSATION" &&
             selectedOption.nextQuestionId.trim() !== ""
           ) {
-            console.log("🔗 Looking for follow-up question...");
             const followUpQuestion = await Question.findById(
               selectedOption.nextQuestionId
             );
-
             if (followUpQuestion) {
-              console.log(
-                "🔗 Found follow-up question:",
-                followUpQuestion.text
-              );
-
-              // ✅ FIXED: Return external_link_with_followup action
               return res.json({
                 action: "external_link_with_followup",
                 url: selectedOption.actionValue,
                 conversation: conversation,
                 message: "Opening external link and continuing...",
-                nextQuestion: {
-                  _id: followUpQuestion._id.toString(),
-                  text: followUpQuestion.text,
-                  type: followUpQuestion.type,
-                  options: followUpQuestion.options || [],
-                  dataCollection: followUpQuestion.dataCollection,
-                  messageSettings: followUpQuestion.messageSettings,
-                  nextQuestionId: followUpQuestion.nextQuestionId
-                    ? followUpQuestion.nextQuestionId.toString()
-                    : null,
-                  isFirst: followUpQuestion.isFirst,
-                  nodeType: followUpQuestion.nodeType,
-                },
+                nextQuestion: transformQuestion(followUpQuestion),
               });
-            } else {
-              console.log("🔗 Follow-up question not found in database");
             }
-          } else {
-            console.log("🔗 No follow-up question specified");
           }
 
-          // ✅ FIXED: No follow-up question - just external link
           return res.json({
             action: "external_link",
             url: selectedOption.actionValue,
             conversation: conversation,
             message: "Opening external link...",
           });
-        } else if (selectedOption.actionType === "end_conversation") {
+        }
+        // Handle end conversation actions
+        else if (
+          selectedOption.actionType === "end_conversation" ||
+          selectedOption.nextQuestionId === "END_CONVERSATION"
+        ) {
+          console.log("🔚 Ending conversation via option");
           conversation.status = "completed";
           await conversation.save();
           return res.json({
@@ -307,54 +264,66 @@ export const processAnswer = async (req, res) => {
             conversation: conversation,
             message: "Thank you for your time! We'll get back to you soon.",
           });
-        } else if (
+        }
+        // Handle next question routing
+        else if (
           selectedOption.nextQuestionId &&
           selectedOption.nextQuestionId !== "END_CONVERSATION" &&
           selectedOption.nextQuestionId.trim() !== ""
         ) {
-          // ✅ FIXED: Handle regular next question routing
           nextQuestion = await Question.findById(selectedOption.nextQuestionId);
+          console.log(
+            "✅ Found next question via options:",
+            nextQuestion?.text
+          );
         }
       }
-    } else if (question.nextQuestionId) {
-      // For text/data collection questions
-      nextQuestion = await Question.findById(question.nextQuestionId);
     }
 
-    if (nextQuestion) {
-      // Transform next question to ensure proper ID format
-      const transformedNext = {
-        _id: nextQuestion._id.toString(),
-        text: nextQuestion.text,
-        type: nextQuestion.type,
-        options: nextQuestion.options || [],
-        dataCollection: nextQuestion.dataCollection,
-        messageSettings: nextQuestion.messageSettings,
-        nextQuestionId: nextQuestion.nextQuestionId
-          ? nextQuestion.nextQuestionId.toString()
-          : null,
-        isFirst: nextQuestion.isFirst,
-        nodeType: nextQuestion.nodeType,
-      };
+    // PRIORITY 2: Fallback to legacy nextQuestionId (simple routing)
+    if (!nextQuestion && question.nextQuestionId) {
+      console.log(
+        "🔄 Using legacy nextQuestionId routing:",
+        question.nextQuestionId
+      );
 
-      console.log("Next question found:", transformedNext.text);
+      if (question.nextQuestionId === "END_CONVERSATION") {
+        console.log("🔚 Ending conversation via legacy field");
+        conversation.status = "completed";
+        await conversation.save();
+        return res.json({
+          action: "end_conversation",
+          conversation: conversation,
+          message: "Thank you for your time! We'll get back to you soon.",
+        });
+      } else {
+        nextQuestion = await Question.findById(question.nextQuestionId);
+        console.log(
+          "✅ Found next question via legacy field:",
+          nextQuestion?.text
+        );
+      }
+    }
+
+    // Continue to next question or end conversation
+    if (nextQuestion) {
+      console.log("➡️ Proceeding to next question:", nextQuestion.text);
 
       res.json({
         action: "next_question",
         conversation: conversation,
-        nextQuestion: transformedNext,
+        nextQuestion: transformQuestion(nextQuestion),
         collectedData: conversation.collectedData,
       });
     } else {
-      // No next question, end conversation
+      // No next question found, end conversation
+      console.log("🔚 No next question found, ending conversation");
       conversation.status = "completed";
       if (conversation.analytics && conversation.metadata?.startedAt) {
         conversation.analytics.sessionDuration =
           Date.now() - new Date(conversation.metadata.startedAt).getTime();
       }
       await conversation.save();
-
-      console.log("No next question found, ending conversation");
 
       res.json({
         action: "end_conversation",
@@ -365,11 +334,27 @@ export const processAnswer = async (req, res) => {
     }
   } catch (error) {
     console.error("Error processing answer:", error);
-    res
-      .status(500)
-      .json({ error: "Failed to process answer", details: error.message });
+    res.status(500).json({
+      error: "Failed to process answer",
+      details: error.message,
+    });
   }
 };
+
+// ✅ Helper function to transform questions consistently
+function transformQuestion(question) {
+  return {
+    _id: question._id.toString(),
+    text: question.text,
+    type: question.type,
+    options: question.options || [],
+    dataCollection: question.dataCollection,
+    messageSettings: question.messageSettings,
+    nextQuestionId: question.nextQuestionId?.toString() || null,
+    isFirst: question.isFirst,
+    nodeType: question.nodeType,
+  };
+}
 
 // ==================== GET ALL QUESTIONS (ADMIN) ====================
 export const getAllQuestions = async (req, res) => {
